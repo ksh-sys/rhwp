@@ -50,7 +50,6 @@ test('검토 i18n 키가 ko/en 에 모두 있다', () => {
     'memo.openOptions.text',
     'memo.clampedToFirstParagraph.text',
     'memo.overlapsField.text',
-    'memo.unreadableHwp.text',
   ];
   for (const locale of ['ko', 'en']) {
     const src = read(`src/i18n/locales/${locale}.ts`);
@@ -58,11 +57,9 @@ test('검토 i18n 키가 ko/en 에 모두 있다', () => {
   }
 });
 
-import { formatWhen, nowIsoSeconds } from '../src/memo/memo-time.ts';
+import { formatWhen } from '../src/memo/memo-time.ts';
 
-test('메모 작성 시각은 한글처럼 현지 시각 + Z 로 쓰고, 읽을 때도 현지 시각으로 보여 준다', () => {
-  const d = new Date(2026, 10, 8, 23, 31, 20); // 2026-11-08 23:31:20 현지
-  assert.equal(nowIsoSeconds(d), '2026-11-08T23:31:20Z');
+test('메모 작성 시각(현지 시각 + Z)은 현지 시각으로 보여 준다 — 새 메모의 시각은 엔진이 적는다', () => {
   assert.equal(formatWhen('2026-11-08T23:31:20Z'), '2026/11/08 23:31');
   assert.equal(formatWhen(''), '');
 });

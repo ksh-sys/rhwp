@@ -1,8 +1,6 @@
 import { getActiveShareSession } from '@/share/share-runtime';
 import { saveToShare, shouldSaveToShare } from '@/share/share-save';
-import { hwpSaveWarning, unreadableMemoCount } from '@/memo/memo-hwp-guard';
-import type { MemoEntry } from '@/memo/memo-types';
-import { showMemoHwpWarning } from '@/ui/memo-hwp-warning-dialog';
+import { RecoveryCipher } from '../../recovery/recovery-crypto';
 import type { CommandDef, CommandServices } from '../types';
 import {
   buildHtmlExportFile,
@@ -16,9 +14,11 @@ import { showConfirm } from '@/ui/confirm-dialog';
 import { showHwpSavePasswordDialog } from '@/ui/hwp-password-dialog';
 import { showUnsavedChangesDialog } from '@/ui/unsaved-changes-dialog';
 import { showHmlSaveFormatDialog } from '@/ui/hml-save-format-dialog';
+import { showPdfSaveFormatDialog } from '@/ui/pdf-save-format-dialog';
 import {
   fileNameForFormat,
   markConvertedHmlSaveHandle,
+  markConvertedPdfSaveHandle,
   requiresSaveFormatChoice,
   resolveSaveTarget,
   type SaveFormat,
@@ -78,6 +78,7 @@ import { t } from '../../i18n/index.ts';
  */
 async function openFileViaPicker(services: CommandServices): Promise<void> {
   await openDocumentViaPicker({
+    pdfImportEnabled: services.wasm.hasPdfImportCapability?.() === true,
     canReplace: () => confirmSaveBeforeReplacingDocument(services),
     windowLike: window as FileSystemWindowLike,
     findFileInput: () => document.getElementById('file-input') as HTMLInputElement | null,
@@ -132,6 +133,7 @@ function flushDeferredPaginationBeforeExplicitOutput(
 
 async function chooseSaveAsFormat(services: CommandServices): Promise<SaveFormat | null> {
   const sourceFormat = services.wasm.getSourceFormat();
+  if (sourceFormat === 'pdf') return showPdfSaveFormatDialog();
   if (sourceFormat !== 'hml') return sourceFormat === 'hwpx' ? 'hwpx' : 'hwp';
   const context = getHmlSaveContext(services);
   return showHmlSaveFormatDialog(
@@ -217,6 +219,13 @@ async function tryFileSystemSave(
   }
 }
 
+function publishSaveProtection(services: CommandServices, protectedFile: boolean,
+  cipher: RecoveryCipher | null, generation: number): void {
+  if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
+  if (protectedFile !== Boolean(cipher)) throw new Error('RECOVERY_PROTECTION_NOT_READY');
+  services.wasm.setRecoveryCipher?.(cipher);
+}
+
 function completeHandleSave(
   services: CommandServices,
   sourceFormat: string,
@@ -224,8 +233,12 @@ function completeHandleSave(
   result: SaveDocumentResult,
   reason: 'save' | 'save-as',
   passwordProtected = false,
+  cipher: RecoveryCipher | null = null,
+  generation = services.wasm.documentGeneration,
 ): void {
+  publishSaveProtection(services, passwordProtected, cipher, generation);
   if (sourceFormat === 'hml') markConvertedHmlSaveHandle(result.handle);
+  if (sourceFormat === 'pdf') markConvertedPdfSaveHandle(result.handle);
   services.wasm.currentFileHandle = result.handle;
   services.wasm.fileName = result.fileName;
   void addRecentDoc({
@@ -310,33 +323,11 @@ async function promptSaveAsOptions(
   return { fileName: selection.fileName, password };
 }
 
-/**
- * .hwp 로 저장하기 전 메모 손실 경고(설계서 §2.1). 엔진이 본문을 읽지 못한 메모(.hwp 출처)가 있으면
- * 사용자에게 HWPX 저장을 권한다. 'hwpx' 면 호출부가 HWPX 저장으로 갈아탄다.
- */
-async function guardHwpMemoLoss(services: CommandServices, format: SaveFormat): Promise<'proceed' | 'hwpx' | 'cancel'> {
-  if (format !== 'hwp') return 'proceed';
-  let entries: MemoEntry[] = [];
-  try {
-    entries = services.wasm.getMemoList();
-  } catch {
-    return 'proceed';
-  }
-  const count = unreadableMemoCount(entries);
-  const message = hwpSaveWarning(count, entries.length, t);
-  if (!message) return 'proceed';
-  return showMemoHwpWarning(message);
-}
-
 async function saveAsFormat(services: CommandServices, format: SaveFormat): Promise<void> {
   let password: string | null = null;
+  let recoveryCipher: RecoveryCipher | null = null;
+  const generation = services.wasm.documentGeneration;
   try {
-    const guard = await guardHwpMemoLoss(services, format);
-    if (guard === 'cancel') return;
-    if (guard === 'hwpx') {
-      await saveAsFormat(services, 'hwpx');
-      return;
-    }
     const sourceFormat = services.wasm.getSourceFormat();
     const options = await promptSaveAsOptions(services, format);
     if (options === null) return;
@@ -344,8 +335,11 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
 
     flushDeferredPaginationBeforeExplicitOutput(services, 'save-as');
     const saveName = options.fileName;
+    recoveryCipher = password !== null ? await RecoveryCipher.create(password) : null;
+    if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
     const payload = createSavePayload(services, format, password ?? undefined);
-    const originalHandle = sourceFormat === 'hml' ? services.wasm.currentFileHandle : null;
+    const originalHandle = sourceFormat === 'hml' || sourceFormat === 'pdf'
+      ? services.wasm.currentFileHandle : null;
     const result = await persistWithContentLoss(
       payload.contentLoss,
       () => tryFileSystemSave(
@@ -363,7 +357,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
         format,
         saveResult as SaveDocumentResult,
         'save-as',
-        password !== null,
+        password !== null, recoveryCipher, generation,
       ),
       showExportContentLoss,
     );
@@ -377,6 +371,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
       payload.contentLoss,
       () => downloadBlob(payload.blob, downloadName),
       () => {
+        publishSaveProtection(services, password !== null, recoveryCipher, generation);
         // download 시작이 실패하면 현재 backing copy의 보호 의도를 유지한다 (#5986).
         services.wasm.fileName = downloadName;
         void addRecentDoc({
@@ -393,6 +388,7 @@ async function saveAsFormat(services: CommandServices, format: SaveFormat): Prom
   } catch (error) {
     reportSaveError('file:save-as', error);
   } finally {
+    if (services.wasm.recoveryCipher !== recoveryCipher) recoveryCipher?.dispose();
     password = '';
   }
 }
@@ -425,6 +421,8 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
     });
   }
   let password: string | null = null;
+  let recoveryCipher: RecoveryCipher | null = null;
+  const generation = services.wasm.documentGeneration;
   try {
     flushDeferredPaginationBeforeExplicitOutput(services, 'save');
     const sourceFormat = services.wasm.getSourceFormat();
@@ -444,19 +442,13 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
         suggestedName: fileNameForFormat(services.wasm.fileName, format),
       };
     }
-    {
-      const guard = await guardHwpMemoLoss(services, target.format);
-      if (guard === 'cancel') return 'cancelled';
-      if (guard === 'hwpx') {
-        await saveAsFormat(services, 'hwpx');
-        return 'cancelled';
-      }
-    }
     if (services.wasm.requiresPasswordForSave) {
       const passwordFormat = requirePasswordSaveFormat(target.format);
       password = await showHwpSavePasswordDialog(fileNameForFormat(services.wasm.fileName, passwordFormat));
       if (password === null) return 'cancelled';
     }
+    recoveryCipher = password !== null ? await RecoveryCipher.create(password) : null;
+    if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
     const payload = createSavePayload(services, target.format, password ?? undefined);
     const result = await persistWithContentLoss(
       payload.contentLoss,
@@ -475,7 +467,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
         target.format,
         saveResult as SaveDocumentResult,
         'save',
-        password !== null,
+        password !== null, recoveryCipher, generation,
       ),
       showExportContentLoss,
     );
@@ -489,6 +481,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
       payload.contentLoss,
       () => downloadBlob(payload.blob, downloadName),
       () => {
+        publishSaveProtection(services, password !== null, recoveryCipher, generation);
         services.wasm.requiresPasswordForSave = password !== null;
         services.documentState.markClean('save');
       },
@@ -499,6 +492,7 @@ export async function saveCurrentDocument(services: CommandServices): Promise<Sa
     reportSaveError('file:save', error);
     return 'failed';
   } finally {
+    if (services.wasm.recoveryCipher !== recoveryCipher) recoveryCipher?.dispose();
     password = '';
   }
 }

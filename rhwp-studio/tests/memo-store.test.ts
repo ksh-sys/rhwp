@@ -9,7 +9,7 @@ const entry = (fieldId: number, paraIndex: number, start: number, end: number): 
   author: '홍길동',
   createdAt: '2026-11-08T14:00:00Z',
   text: `메모 ${fieldId}`,
-  readable: true,
+  editable: true, readOnlyReason: null, parentId: null,
   location: { sectionIndex: 0, paraIndex },
   startCharIdx: start,
   endCharIdx: end,

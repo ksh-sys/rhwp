@@ -6,7 +6,9 @@ use super::DocumentCore;
 use crate::error::HwpError;
 use crate::model::control::{Control, Field, FieldType, Parameter};
 use crate::model::event::DocumentEvent;
-use crate::model::hyperlink::{command_uri, web_command};
+use crate::model::hyperlink::{
+    bookmark_command, command_bookmark, command_uri, destination_command,
+};
 use crate::model::paragraph::{FieldRange, Paragraph};
 use crate::parser::tags;
 
@@ -29,9 +31,6 @@ impl HyperlinkTarget {
     }
 }
 
-/// 범위 필드(하이퍼링크·메모) 공통 문단 주소 — 같은 JSON `{section, para, cellPath}`.
-pub type FieldTarget = HyperlinkTarget;
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HyperlinkInfo {
@@ -40,6 +39,9 @@ pub struct HyperlinkInfo {
     pub end: usize,
     pub text: String,
     pub uri: String,
+    /// 문서 내부 책갈피 링크의 대상 이름. `uri`에는 원문 주소(`?<이름>`)가 그대로 남는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bookmark: Option<String>,
 }
 
 impl DocumentCore {
@@ -66,6 +68,7 @@ impl DocumentCore {
                         .take(range.end_char_idx.saturating_sub(range.start_char_idx))
                         .collect(),
                     uri: command_uri(&field.command),
+                    bookmark: command_bookmark(&field.command),
                 })
             })
             .collect())
@@ -80,44 +83,35 @@ impl DocumentCore {
         end: usize,
         uri: &str,
     ) -> Result<u32, HwpError> {
-        let command = web_command(uri)?;
-        let char_shapes = &self.document.doc_info.char_shapes;
-        let original_format = {
-            let anchor = self.hyperlink_paragraph(target)?;
-            crate::model::hyperlink_format::OriginalFormat::capture(anchor, char_shapes, start, end)
-        };
-        self.insert_range_field_native(
-            target,
-            start,
-            end,
-            |field_id, _anchor| Field {
-                field_type: FieldType::Hyperlink,
-                command,
-                ctrl_id: tags::FIELD_HYPERLINK,
-                field_id,
-                hyperlink_format: original_format.map(Box::new),
-                ..Default::default()
-            },
-            hyperlink_event,
-        )
+        self.insert_hyperlink_command(target, start, end, destination_command(uri)?)
     }
 
-    /// 범위 필드 삽입 공통 경로(하이퍼링크·메모). 검증·겹침 거부·field_id 채번·8유닛 마커
-    /// 축 이동·controls/field_ranges 삽입·커밋까지. `build(field_id, anchor)`가 필드 본체를,
-    /// `event_of(target, field_id)`가 이벤트 로그 항목을 만든다.
-    pub(crate) fn insert_range_field_native(
+    /// 선택한 표시 문자열에 문서 내부 책갈피 링크를 붙인다. 책갈피가 문서에 있어야 한다.
+    pub fn insert_bookmark_hyperlink_native(
         &mut self,
-        target: &FieldTarget,
+        target: &HyperlinkTarget,
         start: usize,
         end: usize,
-        build: impl FnOnce(u32, &Paragraph) -> Field,
-        event_of: fn(&FieldTarget, u32) -> DocumentEvent,
+        bookmark: &str,
+    ) -> Result<u32, HwpError> {
+        let command = self.existing_bookmark_command(bookmark)?;
+        self.insert_hyperlink_command(target, start, end, command)
+    }
+
+    fn insert_hyperlink_command(
+        &mut self,
+        target: &HyperlinkTarget,
+        start: usize,
+        end: usize,
+        command: String,
     ) -> Result<u32, HwpError> {
         self.validate_hyperlink_paragraph(target)?;
         let mut candidate = self.hyperlink_paragraph(target)?.clone();
         let len = candidate.text.chars().count();
         if start >= end || end > len {
-            return Err(invalid("문단 안의 비어 있지 않은 범위가 필요합니다"));
+            return Err(invalid(
+                "하이퍼링크는 문단 안의 비어 있지 않은 범위가 필요합니다",
+            ));
         }
         if candidate.field_ranges.iter().any(|r| {
             start < r.end_char_idx && r.start_char_idx < end
@@ -125,7 +119,7 @@ impl DocumentCore {
                     && start <= r.start_char_idx
                     && r.start_char_idx < end)
         }) {
-            return Err(invalid("기존 필드와 겹치는 범위에는 넣을 수 없습니다"));
+            return Err(invalid("기존 필드와 겹치는 하이퍼링크는 지원하지 않습니다"));
         }
         let mut max_id = 0;
         for s in &self.document.sections {
@@ -151,7 +145,12 @@ impl DocumentCore {
                     > start
             })
             .unwrap_or(candidate.controls.len());
-        let field = build(field_id, &candidate);
+        let original_format = crate::model::hyperlink_format::OriginalFormat::capture(
+            &candidate,
+            &self.document.doc_info.char_shapes,
+            start,
+            end,
+        );
         let end_raw = raw_boundary(&candidate, end);
         let start_raw = raw_boundary(&candidate, start);
         shift_axis(&mut candidate, end_raw, 8)?;
@@ -161,9 +160,17 @@ impl DocumentCore {
                 r.control_idx += 1;
             }
         }
-        candidate
-            .controls
-            .insert(insert_idx, Control::Field(Field { field_id, ..field }));
+        candidate.controls.insert(
+            insert_idx,
+            Control::Field(Field {
+                field_type: FieldType::Hyperlink,
+                command,
+                ctrl_id: tags::FIELD_HYPERLINK,
+                field_id,
+                hyperlink_format: original_format.map(Box::new),
+                ..Default::default()
+            }),
+        );
         candidate
             .ctrl_data_records
             .resize(candidate.controls.len() - 1, None);
@@ -177,7 +184,7 @@ impl DocumentCore {
         candidate
             .field_ranges
             .sort_by_key(|r| (r.start_char_idx, r.control_idx));
-        self.commit_field_paragraph(target, candidate, event_of(target, field_id))?;
+        self.commit_hyperlink_paragraph(target, candidate, field_id)?;
         Ok(field_id)
     }
 
@@ -188,16 +195,50 @@ impl DocumentCore {
         field_id: u32,
         uri: &str,
     ) -> Result<bool, HwpError> {
-        let command = web_command(uri)?;
+        let command = destination_command(uri)?;
+        self.update_hyperlink_command(target, field_id, command, Some(uri))
+    }
+
+    /// 책갈피 링크의 대상 책갈피만 바꾼다. 동일 대상은 false를 반환한다.
+    pub fn update_bookmark_hyperlink_native(
+        &mut self,
+        target: &HyperlinkTarget,
+        field_id: u32,
+        bookmark: &str,
+    ) -> Result<bool, HwpError> {
+        let command = self.existing_bookmark_command(bookmark)?;
+        self.update_hyperlink_command(target, field_id, command, None)
+    }
+
+    /// `path`는 웹 링크의 `Path` 파라미터 값이다. 책갈피 링크는 `Path`를 쓰지 않는다.
+    fn update_hyperlink_command(
+        &mut self,
+        target: &HyperlinkTarget,
+        field_id: u32,
+        command: String,
+        path: Option<&str>,
+    ) -> Result<bool, HwpError> {
         self.validate_hyperlink_paragraph(target)?;
         let p = self.hyperlink_paragraph(target)?;
         let (_, idx) = find_link(p, field_id)?;
         let Control::Field(field) = &p.controls[idx] else {
             unreachable!()
         };
-        // 기존 mail/file/internal 링크를 웹 링크로 암묵적으로 바꾸지 않는다.
-        web_command(&command_uri(&field.command))?;
-        if command_uri(&field.command) == uri {
+        // 링크 종류(웹/책갈피)를 암묵적으로 바꾸지 않는다. Category/TargetType 파라미터가 어긋난다.
+        // 외부 목적지는 종류를 보존하고 책갈피 링크와 구별한다.
+        let same_kind = match path {
+            Some(_) => {
+                destination_command(&command_uri(&field.command)).is_ok()
+                    && command_bookmark(&field.command).is_none()
+            }
+            None => command_bookmark(&field.command).is_some(),
+        };
+        if !same_kind {
+            return Err(invalid(
+                "다른 종류의 하이퍼링크는 이 주소로 수정할 수 없습니다",
+            ));
+        }
+        if command_uri(&field.command) == command_uri(&command) {
             return Ok(false);
         }
         let mut candidate = p.clone();
@@ -219,7 +260,11 @@ impl DocumentCore {
                         *value = command.clone();
                         has_command = true;
                     }
-                    "Path" => *value = uri.to_string(),
+                    "Path" => {
+                        if let Some(path) = path {
+                            *value = path.to_string();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -232,7 +277,7 @@ impl DocumentCore {
             });
         }
         // HWP5 command는 CTRL_HEADER에 따로 저장된다. 해석하지 않는 CTRL_DATA는 보존한다.
-        self.commit_field_paragraph(target, candidate, hyperlink_event(target, field_id))?;
+        self.commit_hyperlink_paragraph(target, candidate, field_id)?;
         Ok(true)
     }
 
@@ -281,6 +326,16 @@ impl DocumentCore {
             .find(|s| s.start_pos <= raw_start)
             .cloned();
         let new_len = text.chars().count();
+        // 다른 컨트롤은 바꾼 글자를 기준으로 옮긴다 — 지운 글자 사이·뒤 갭의 컨트롤은 새 글자 뒤로 간다.
+        let positions: Vec<usize> = candidate
+            .control_text_positions()
+            .into_iter()
+            .map(|at| match at {
+                _ if at <= start => at,
+                _ if at <= end => start + new_len,
+                _ => at - (end - start) + new_len,
+            })
+            .collect();
         // 먼저 삽입하여 빈 필드로 축소되는 중간 상태를 피한다.
         candidate.insert_text_at(start, text);
         candidate.delete_text_at(start + new_len, end - start);
@@ -301,16 +356,17 @@ impl DocumentCore {
         if let Control::Field(f) = &mut candidate.controls[ctrl_idx] {
             f.hyperlink_format = original_format;
         }
+        candidate.rebuild_char_offsets(&positions);
         // 새 글자는 기존 링크 첫 글자의 서식을 이어받는다.
         if let Some(mut shape) = shape {
-            shape.start_pos = raw_start;
-            candidate.char_shapes.retain(|s| s.start_pos != raw_start);
+            let new_start = raw_boundary(&candidate, start);
+            shape.start_pos = new_start;
+            candidate.char_shapes.retain(|s| s.start_pos != new_start);
             candidate.char_shapes.push(shape);
             candidate.char_shapes.sort_by_key(|s| s.start_pos);
         }
-        super::queries::field_query::rebuild_char_offsets(&mut candidate);
         candidate.stored_text_partition_dirty = true;
-        self.commit_field_paragraph(target, candidate, hyperlink_event(target, field_id))?;
+        self.commit_hyperlink_paragraph(target, candidate, field_id)?;
         Ok(true)
     }
 
@@ -330,38 +386,9 @@ impl DocumentCore {
         field_id: u32,
         restore_format: bool,
     ) -> Result<(), HwpError> {
-        self.remove_range_field_inner(
-            target,
-            field_id,
-            restore_format,
-            |f| f.field_type == FieldType::Hyperlink,
-            hyperlink_event,
-        )
-    }
-
-    /// 범위 필드의 마커만 걷어내고 글자는 남긴다(하이퍼링크·메모 공통). 글자 서식은 건드리지 않는다.
-    /// `accept` 가 참인 필드만 대상이고, `event_of` 가 이벤트 로그 항목을 만든다.
-    pub(crate) fn remove_range_field_keep_text_native(
-        &mut self,
-        target: &FieldTarget,
-        field_id: u32,
-        accept: impl Fn(&Field) -> bool,
-        event_of: fn(&FieldTarget, u32) -> DocumentEvent,
-    ) -> Result<(), HwpError> {
-        self.remove_range_field_inner(target, field_id, false, accept, event_of)
-    }
-
-    fn remove_range_field_inner(
-        &mut self,
-        target: &FieldTarget,
-        field_id: u32,
-        restore_format: bool,
-        accept: impl Fn(&Field) -> bool,
-        event_of: fn(&FieldTarget, u32) -> DocumentEvent,
-    ) -> Result<(), HwpError> {
         self.validate_hyperlink_paragraph(target)?;
         let mut candidate = self.hyperlink_paragraph(target)?.clone();
-        let (range_idx, ctrl_idx) = find_field(&candidate, field_id, accept)?;
+        let (range_idx, ctrl_idx) = find_link(&candidate, field_id)?;
         let range = candidate.field_ranges[range_idx].clone();
         let formats = match &candidate.controls[ctrl_idx] {
             Control::Field(f) if restore_format => f
@@ -395,6 +422,7 @@ impl DocumentCore {
                 range.control_idx -= 1;
             }
         }
+        candidate.forget_para_text_if_emptied();
         for (start, end, mods) in formats {
             let ids = self
                 .document
@@ -406,8 +434,16 @@ impl DocumentCore {
             })?;
         }
         self.rebuild_resolved_styles();
-        self.commit_field_paragraph(target, candidate, event_of(target, field_id))?;
+        self.commit_hyperlink_paragraph(target, candidate, field_id)?;
         Ok(())
+    }
+
+    fn existing_bookmark_command(&self, bookmark: &str) -> Result<String, HwpError> {
+        let command = bookmark_command(bookmark)?;
+        if !self.has_bookmark_named(bookmark) {
+            return Err(invalid("문서에 없는 책갈피입니다"));
+        }
+        Ok(command)
     }
 
     pub(crate) fn hyperlink_paragraph(
@@ -444,8 +480,8 @@ impl DocumentCore {
                         .ok_or_else(|| invalid("셀 인덱스 초과"))?
                         .paragraphs
                 }
-                Some(Control::Shape(shape)) if cell_idx == 0 => {
-                    &super::get_textbox_from_shape(shape)
+                Some(Control::Shape(shape)) => {
+                    &super::helpers::get_textbox_at(shape, cell_idx)
                         .ok_or_else(|| invalid("글상자가 없는 도형"))?
                         .paragraphs
                 }
@@ -456,7 +492,7 @@ impl DocumentCore {
         Ok((paragraphs, para_idx))
     }
 
-    pub(crate) fn validate_hyperlink_paragraph(&self, target: &HyperlinkTarget) -> Result<(), HwpError> {
+    fn validate_hyperlink_paragraph(&self, target: &HyperlinkTarget) -> Result<(), HwpError> {
         let p = self.hyperlink_paragraph(target)?;
         if p.field_ranges.iter().any(|r| {
             r.start_char_idx > r.end_char_idx
@@ -506,12 +542,11 @@ impl DocumentCore {
         Ok(())
     }
 
-    /// 바뀐 문단을 되돌려 넣고 재조판·페이지·이벤트 후처리를 한다(범위 필드 공통).
-    pub(crate) fn commit_field_paragraph(
+    fn commit_hyperlink_paragraph(
         &mut self,
-        target: &FieldTarget,
+        target: &HyperlinkTarget,
         candidate: Paragraph,
-        event: DocumentEvent,
+        field_id: u32,
     ) -> Result<(), HwpError> {
         let section = target.section;
         let para = target.para;
@@ -549,17 +584,13 @@ impl DocumentCore {
         self.mark_section_dirty(section);
         self.paginate_if_needed();
         self.invalidate_page_tree_cache();
-        self.event_log.push(event);
+        self.event_log.push(DocumentEvent::HyperlinkChanged {
+            section,
+            para,
+            cell_path: target.cell_path.clone(),
+            field_id,
+        });
         Ok(())
-    }
-}
-
-fn hyperlink_event(target: &FieldTarget, field_id: u32) -> DocumentEvent {
-    DocumentEvent::HyperlinkChanged {
-        section: target.section,
-        para: target.para,
-        cell_path: target.cell_path.clone(),
-        field_id,
     }
 }
 
@@ -568,24 +599,16 @@ fn invalid(message: &str) -> HwpError {
 }
 
 fn find_link(p: &Paragraph, id: u32) -> Result<(usize, usize), HwpError> {
-    find_field(p, id, |f| f.field_type == FieldType::Hyperlink)
-        .map_err(|_| invalid("하이퍼링크 필드를 찾을 수 없습니다"))
-}
-
-/// field_id 가 같고 `accept` 를 만족하는 범위 필드의 (field_ranges 인덱스, controls 인덱스).
-pub(crate) fn find_field(
-    p: &Paragraph,
-    id: u32,
-    accept: impl Fn(&Field) -> bool,
-) -> Result<(usize, usize), HwpError> {
     p.field_ranges
         .iter()
         .enumerate()
         .find_map(|(idx, r)| match p.controls.get(r.control_idx) {
-            Some(Control::Field(f)) if f.field_id == id && accept(f) => Some((idx, r.control_idx)),
+            Some(Control::Field(f)) if f.field_type == FieldType::Hyperlink && f.field_id == id => {
+                Some((idx, r.control_idx))
+            }
             _ => None,
         })
-        .ok_or_else(|| invalid("필드를 찾을 수 없습니다"))
+        .ok_or_else(|| invalid("하이퍼링크 필드를 찾을 수 없습니다"))
 }
 
 fn raw_boundary(p: &Paragraph, offset: usize) -> u32 {

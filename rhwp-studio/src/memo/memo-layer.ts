@@ -281,14 +281,8 @@ export class MemoLayer {
     const body = el.querySelector<HTMLElement>('.memo-body')!;
     const close = el.querySelector<HTMLElement>('.memo-close')!;
     close.style.display = this.opts.onDelete ? '' : 'none';
-    if (!m.readable) {
-      body.replaceChildren();
-      body.classList.add('memo-unreadable');
-      body.textContent = t('memo.unreadableHwp.text');
-      return;
-    }
-    body.classList.remove('memo-unreadable');
-    if (this.opts.onEditText) {
+    // 고칠 수 없는 메모(보호 문서, 본문에 개체·서식이 섞인 메모)는 글자만 보여 준다
+    if (this.opts.onEditText && m.editable) {
       let ta = body.querySelector<HTMLTextAreaElement>('textarea.memo-text');
       if (!ta) {
         body.replaceChildren();
@@ -328,6 +322,7 @@ export class MemoLayer {
       if (document.activeElement !== ta && ta.value !== m.text) ta.value = m.text;
       this.autoGrow(ta);
     } else {
+      body.replaceChildren();
       body.textContent = m.text;
     }
   }

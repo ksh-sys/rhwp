@@ -95,11 +95,6 @@
   word-break: break-word;
 }
 
-.memo-body.memo-unreadable {
-  color: #777;
-  font-style: italic;
-}
-
 .memo-text {
   display: block;
   width: 100%;

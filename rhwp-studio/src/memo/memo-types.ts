@@ -16,16 +16,20 @@ export interface MemoLocation {
   }>;
 }
 
-/** 엔진 `getMemoList` 항목 */
+/** 메모 UI 가 쓰는 항목 — 엔진 `getMemoList` 를 `memo-engine.ts` 가 이 모양으로 옮긴다 */
 export interface MemoEntry {
   fieldId: number;
   number: number;
   author: string;
-  /** ISO 8601 UTC — .hwp 출처 등 알 수 없으면 빈 문자열 */
+  /** 현지 시각 + `Z`(한글과 같은 표기) — 알 수 없으면 빈 문자열 */
   createdAt: string;
   text: string;
-  /** 본문을 읽었는지 — .hwp 출처 메모는 false */
-  readable: boolean;
+  /** 본문을 고칠 수 있는지 — 보호 문서, 본문에 개체·서식이 섞인 메모는 false */
+  editable: boolean;
+  /** 고칠 수 없는 까닭(엔진 코드: protected·object 등). 고칠 수 있으면 null */
+  readOnlyReason: string | null;
+  /** 댓글이면 부모 메모의 fieldId, 아니면 null */
+  parentId: number | null;
   location: MemoLocation;
   startCharIdx: number;
   endCharIdx: number;

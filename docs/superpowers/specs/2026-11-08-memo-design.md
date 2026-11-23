@@ -1,6 +1,11 @@
 # 메모(검토 주석) — 설계
 
 > 2026-11-08 · 구현 전 승인 문서. rhwp 포크(`kossa/0.8.7`)에서 작업하며 upstream 기여 가능한 형태를 유지한다.
+>
+> **0.9.1 병합 뒤(2026-11)**: 엔진 쪽은 upstream 의 메모 API(`getMemoList`·`insertMemo`·`insertMemoByPath`·
+> `setMemoText`·`removeMemo`)로 갈아탔다. 이 문서의 엔진 절(§2 의 `insertMemoEx` 등, `.hwp` 본문을 읽지 못한다는
+> 제약, 범위 0 메모를 편집기가 지우는 규칙)은 이력으로만 남긴다 — 지금은 엔진이 `.hwp` 메모를 읽고 쓰며,
+> 기준 글자가 모두 지워진 메모도 엔진이 같은 편집에서 지운다. 편집기 쪽 변환은 `rhwp-studio/src/memo/memo-engine.ts`.
 
 ## 1. 왜
 

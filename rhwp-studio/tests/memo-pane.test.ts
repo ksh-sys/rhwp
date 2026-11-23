@@ -10,7 +10,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(path.join(here, '..', rel), 'utf8');
 
 const entry = (fieldId: number, text: string): MemoEntry => ({
-  fieldId, number: fieldId, author: '홍길동', createdAt: '2026-11-08T14:00:00Z', text, readable: true,
+  fieldId, number: fieldId, author: '홍길동', createdAt: '2026-11-08T14:00:00Z', text, editable: true, readOnlyReason: null, parentId: null,
   location: { sectionIndex: 0, paraIndex: fieldId }, startCharIdx: 0, endCharIdx: 2,
 });
 

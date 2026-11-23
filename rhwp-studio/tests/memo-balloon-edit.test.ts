@@ -21,7 +21,6 @@ test('풍선 본문은 textarea 로 편집하고 Escape(원복)·Ctrl+Enter(확�
 test('캐럿 이동 시 그 자리의 메모를 활성화하고, 풍선/밑줄 클릭은 본문 캐럿을 앵커로 옮긴다', () => {
   const main = read('src/main.ts');
   assert.match(main, /cursor-para-changed[\s\S]{0,400}findAtCaret/);
-  assert.match(main, /collapsedMemos/);
   assert.match(main, /moveCursorTo/);
 });
 

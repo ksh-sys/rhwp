@@ -6,6 +6,11 @@
 /// 문서 변경 이벤트
 #[derive(Debug, Clone)]
 pub enum DocumentEvent {
+    /// 개체 슬롯을 옮긴 뒤 새 소유 주소를 알린다.
+    InlineControlMoved {
+        source: crate::document_core::inline_control::InlineControlAddress,
+        destination: crate::document_core::inline_control::InlineControlAddress,
+    },
     /// Atomic fixed-form fill; paragraph indices are section-local owning roots.
     TemplateFilled {
         section: usize,
@@ -61,14 +66,6 @@ pub enum DocumentEvent {
 
     /// 텍스트를 보존한 하이퍼링크 메타데이터 변경.
     HyperlinkChanged {
-        section: usize,
-        para: usize,
-        cell_path: Vec<(usize, usize, usize)>,
-        field_id: u32,
-    },
-
-    /// 메모(검토 주석) 넣기·내용 변경·삭제 — 본문 텍스트는 보존된다.
-    MemoChanged {
         section: usize,
         para: usize,
         cell_path: Vec<(usize, usize, usize)>,
@@ -188,20 +185,13 @@ impl DocumentEvent {
     /// 이벤트를 JSON 객체 문자열로 직렬화한다.
     pub fn to_json(&self) -> String {
         match self {
+            DocumentEvent::InlineControlMoved { source, destination } => serde_json::json!({"type": "InlineControlMoved", "source": source, "destination": destination}).to_string(),
             DocumentEvent::HyperlinkChanged {
                 section,
                 para,
                 cell_path,
                 field_id,
             } => serde_json::json!({ "type": "HyperlinkChanged", "section": section,
-                    "para": para, "cellPath": cell_path, "fieldId": field_id })
-            .to_string(),
-            DocumentEvent::MemoChanged {
-                section,
-                para,
-                cell_path,
-                field_id,
-            } => serde_json::json!({ "type": "MemoChanged", "section": section,
                     "para": para, "cellPath": cell_path, "fieldId": field_id })
             .to_string(),
             DocumentEvent::TemplateFilled {

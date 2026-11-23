@@ -21,8 +21,6 @@ function statusNotice(message: string, ms = 4000): void {
   }, ms);
 }
 
-export { nowIsoSeconds } from '@/memo/memo-time';
-import { nowIsoSeconds } from '@/memo/memo-time';
 
 /** 메모 표시·안내선·내용 보기 체크 상태를 메뉴·리본에 반영한다(시작 시·토글 뒤). */
 export function syncMemoMenu(): void {
@@ -88,7 +86,7 @@ export const reviewCommands: CommandDef[] = [
         });
         return;
       }
-      const result = ih.insertMemoAtSelection(userName, nowIsoSeconds());
+      const result = ih.insertMemoAtSelection(userName);
       if (!result.ok) {
         if (result.reason === 'overlap') showToast({ message: t('memo.overlapsField.text') });
         else if (result.reason === 'no-range') statusNotice(t('memo.noRange.text'));

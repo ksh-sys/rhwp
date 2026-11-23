@@ -1,6 +1,6 @@
 import { defineConfig } from 'vite';
 import { resolve, extname, join } from 'path';
-import { readFileSync, readFile, rmSync } from 'fs';
+import { cpSync, readFileSync, readFile, rmSync, stat, statSync } from 'fs';
 import { VitePWA } from 'vite-plugin-pwa';
 
 const configDir = import.meta.dirname;
@@ -20,12 +20,32 @@ const useSubsecondWasm = process.env.RHWP_SUBSECOND === '1';
  * `studio-plugin` 청크 자체가 남지 않는다. studio 만 떼어 배포할 때 쓴다.
  */
 const withHwpctrl = process.env.RHWP_WITHOUT_HWPCTRL !== '1';
+/**
+ * AI 도우미 포함 여부. `RHWP_WITHOUT_AI=1` 이면 `main.ts` 의 동적 import 분기가 tree-shake 되어
+ * AI 청크와 제공자 SDK 가 산출물에 남지 않는다.
+ */
+const withAi = process.env.RHWP_WITHOUT_AI !== '1';
 
 /** 앱 설치(PWA) 범위 — RHWP_BASE 로 다른 경로에 둘 때 시작 주소·파일 열기도 그 경로를 따른다 */
 const pwaScope = process.env.RHWP_BASE || '/rhwp/';
 
+/**
+ * `public/fonts` 는 저장소에서 `../../assets/fonts` 를 가리키는 심볼릭 링크다. 심볼릭 링크를 만들지
+ * 못하는 체크아웃(Windows 의 core.symlinks=false)에서는 경로만 적힌 작은 글 파일로 풀려, 글꼴이
+ * 산출물에 실리지 않고 `fonts/*.woff2` 요청이 모두 실패한다. 그때만 글꼴 폴더를 직접 잇는다.
+ */
+const fontsLink = resolve(configDir, 'public', 'fonts');
+const fontsSource = resolve(configDir, '..', 'assets', 'fonts');
+const fontsLinkIsStub = (() => {
+  try {
+    return statSync(fontsLink).isFile();
+  } catch {
+    return false;
+  }
+})();
+
 export default defineConfig({
-  // 협회 배포는 /hwp-studio/ 아래에 둔다 — 자산 경로가 절대 '/'면 그 폴더에서 404 가 난다.
+  // 하위 경로(예: /hwpx/)에 배포할 때 쓴다 — 자산 경로가 절대 '/'면 그 폴더에서 404 가 난다.
   // 환경변수로 받아 업스트림 기본값(루트 배포)은 그대로 둔다.
   base: process.env.RHWP_BASE || '/',
   define: {
@@ -36,6 +56,7 @@ export default defineConfig({
       process.env.RHWP_DISABLE_EXTERNAL_WEBFONTS === '1',
     ),
     __RHWP_HWPCTRL__: JSON.stringify(withHwpctrl),
+    __RHWP_AI__: JSON.stringify(withAi),
   },
   resolve: {
     alias: {
@@ -49,6 +70,11 @@ export default defineConfig({
       '@rhwp/hwpctrl/studio-plugin': resolve(configDir, '..', 'npm', 'hwpctrl-ocx', 'src', 'studio-plugin.mjs'),
     },
   },
+  // AI SDK 는 질문할 때 동적 import 로만 들어온다. 개발 서버가 그때 처음 발견하면 의존성을
+  // 다시 최적화하며 페이지를 새로 고쳐 진행 중인 대화와 열린 문서를 잃는다 — 시작할 때 미리 묶는다.
+  optimizeDeps: withAi
+    ? { include: ['@anthropic-ai/sdk', '@anthropic-ai/sdk/lib/transform-json-schema'] }
+    : {},
   server: {
     host: '127.0.0.1',
     port: 7700,
@@ -66,6 +92,7 @@ export default defineConfig({
       allow: [
         configDir,
         resolve(configDir, '..', 'pkg'),
+        resolve(configDir, '..', 'rhwp-shared'),
         subsecondWasmDir,
         resolve(configDir, '..', 'samples'),
         resolve(configDir, '..', 'npm', 'editor'),
@@ -73,6 +100,22 @@ export default defineConfig({
     },
     watch: {
       ignored: ['**/librhwp-subsecond-patch-*.wasm'],
+    },
+  },
+  build: {
+    // 현재 약 2.2 MB인 Studio 진입 청크는 허용하되 추가 증가는 계속 알린다.
+    chunkSizeWarningLimit: 2500,
+    rolldownOptions: {
+      checks: { bundlerTimings: false },
+      onwarn(warning, defaultHandler) {
+        const message = warning.message.replaceAll('\\', '/');
+        // CanvasKit의 Node 전용 분기에 있는 fs/path 참조만 경고에서 제외한다.
+        if (
+          message.includes('/canvaskit-wasm/') &&
+          /Module "(fs|path)" has been externalized for browser compatibility/.test(message)
+        ) return;
+        defaultHandler(warning);
+      },
     },
   },
   plugins: [
@@ -84,6 +127,29 @@ export default defineConfig({
       apply: 'build',
       closeBundle() {
         rmSync(resolve(configDir, 'dist', 'share-provider.dev.js'), { force: true });
+      },
+    },
+    // 심볼릭 링크가 글 파일로 풀린 체크아웃에서 글꼴을 산출물·개발 서버에 직접 싣는다(위 fontsLinkIsStub 설명)
+    {
+      name: 'fonts-without-symlink',
+      closeBundle() {
+        if (!fontsLinkIsStub || process.env.VITEST || this.meta.watchMode) return;
+        const out = resolve(configDir, 'dist', 'fonts');
+        rmSync(out, { force: true, recursive: true });
+        cpSync(fontsSource, out, { recursive: true });
+      },
+      configureServer(server) {
+        if (!fontsLinkIsStub) return;
+        server.middlewares.use('/fonts', (req, res, next) => {
+          const name = decodeURIComponent((req.url ?? '').split('?')[0]).replace(/^\/+/, '');
+          if (!name || name.includes('..') || name.includes('\\')) return next();
+          readFile(join(fontsSource, name), (err: NodeJS.ErrnoException | null, data: Buffer) => {
+            if (err) return next();
+            const types: Record<string, string> = { '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.txt': 'text/plain; charset=utf-8' };
+            res.setHeader('Content-Type', types[extname(name).toLowerCase()] ?? 'application/octet-stream');
+            res.end(data);
+          });
+        });
       },
     },
     {
@@ -117,6 +183,15 @@ export default defineConfig({
           const full = join(samplesDir, relPath);
           if (!full.startsWith(samplesDir)) { res.statusCode = 403; return res.end(); }
           readFile(full, (err: NodeJS.ErrnoException | null, data: Buffer) => {
+            // Repository samples take precedence; Vite serves existing public-only fixtures.
+            if (err?.code === 'ENOENT') {
+              stat(join(configDir, 'public', 'samples', relPath), (publicError, entry) => {
+                if (!publicError && entry.isFile()) return next();
+                res.statusCode = 404;
+                res.end();
+              });
+              return;
+            }
             if (err) { res.statusCode = 404; return res.end(); }
             const ext = extname(full).toLowerCase();
             const mime: Record<string, string> = {

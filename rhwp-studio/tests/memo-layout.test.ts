@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { computeMemoLayout, type MemoLayoutInput } from '../src/memo/memo-layout.ts';
 import type { MemoEntry } from '../src/memo/memo-types.ts';
 
-const entry = (fieldId: number, readable = true): MemoEntry => ({
+const entry = (fieldId: number, editable = true): MemoEntry => ({
   fieldId,
   number: fieldId,
   author: '홍길동',
   createdAt: '2026-11-08T14:00:00Z',
   text: `메모 ${fieldId}`,
-  readable,
+  editable, readOnlyReason: null, parentId: null,
   location: { sectionIndex: 0, paraIndex: 0 },
   startCharIdx: 0,
   endCharIdx: 2,
